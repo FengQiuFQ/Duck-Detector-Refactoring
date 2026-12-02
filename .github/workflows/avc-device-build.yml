@@ -1,0 +1,77 @@
+name: AVC device validation artifacts
+
+on:
+  push:
+    branches: [validation/selinux-avc-ksu]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 9c960814a5238df1d9a6812b01245c424ef12de7
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-android-build
+        with:
+          cache-read-only: "true"
+
+      - name: Keep test packages separate from the installed application
+        shell: bash
+        run: |
+          cat > /tmp/avc-validation.gradle <<'GROOVY'
+          gradle.beforeProject { project ->
+              if (project.path == ':app') {
+                  project.pluginManager.withPlugin('com.android.application') {
+                      project.extensions.getByName('androidComponents').finalizeDsl { android ->
+                          android.buildTypes.configureEach {
+                              applicationIdSuffix = '.avcvalidation'
+                          }
+                      }
+                  }
+              }
+          }
+          GROOVY
+
+      - name: Generate contributors asset
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SHA: 9c960814a5238df1d9a6812b01245c424ef12de7
+        run: ./gradlew --stacktrace -Pduckdetector.githubContributors.refresh=true :app:generateGithubContributorsAsset
+
+      - name: Assemble debug application and device tests
+        env:
+          GITHUB_SHA: 9c960814a5238df1d9a6812b01245c424ef12de7
+        run: ./gradlew --no-configuration-cache --stacktrace --init-script /tmp/avc-validation.gradle :app:assembleDebug :app:assembleDebugAndroidTest
+
+      - name: Assemble minified release application
+        env:
+          GITHUB_SHA: 9c960814a5238df1d9a6812b01245c424ef12de7
+        run: ./gradlew --no-configuration-cache --stacktrace --init-script /tmp/avc-validation.gradle :app:assembleRelease
+
+      - name: Record source and APK hashes
+        if: always()
+        shell: bash
+        run: |
+          git rev-parse HEAD > source-commit.txt
+          find app/build/outputs/apk -name '*.apk' -type f -exec sha256sum {} + > apk-sha256.txt
+
+      - name: Upload device validation artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: avc-device-validation-9c960814
+          path: |
+            app/build/outputs/apk/**/*.apk
+            app/build/outputs/mapping/release/mapping.txt
+            source-commit.txt
+            apk-sha256.txt
+          if-no-files-found: error
+          retention-days: 7
