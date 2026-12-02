@@ -1,0 +1,321 @@
+name: IME full application validation
+
+on:
+  push:
+    branches: [validation/ime-package-visibility]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Exact candidate commit or branch to validate
+        required: false
+        default: da99171761e4ec66103e6ec85801d0e9f7bad04e
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ime-validation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  full-application:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.ref || 'da99171761e4ec66103e6ec85801d0e9f7bad04e' }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Record resolved source
+        shell: bash
+        env:
+          REQUESTED_SOURCE_REF: ${{ inputs.ref || 'da99171761e4ec66103e6ec85801d0e9f7bad04e' }}
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > source-commit.txt
+          git submodule status --recursive > source-submodules.txt
+          git status --short --untracked-files=no > source-status-before-build.txt
+          printf '%s\n' "$REQUESTED_SOURCE_REF" > requested-source-ref.txt
+          printf 'SOURCE_COMMIT=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Set up repository-pinned Android toolchain
+        id: toolchain
+        uses: ./.github/actions/setup-android-build
+        with:
+          cache-read-only: "true"
+
+      - name: Configure complete application for side-by-side validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          configuration_dir="$RUNNER_TEMP/ime-validation-config"
+          mkdir -p "$configuration_dir" ime-validation-config
+          cat > "$configuration_dir/init.gradle" <<'GROOVY'
+          gradle.beforeProject { project ->
+              if (project.path == ':app') {
+                  project.pluginManager.withPlugin('com.android.application') {
+                      project.extensions.getByName('androidComponents').finalizeDsl { android ->
+                          if (android.namespace != 'com.eltavine.duckdetector' ||
+                              android.defaultConfig.applicationId != 'com.eltavine.duckdetector') {
+                              throw new GradleException('Unexpected application identity for IME validation')
+                          }
+                          android.defaultConfig.testApplicationId = 'com.eltavine.duckdetector.imevalidation.test'
+                          android.buildTypes.configureEach { buildType ->
+                              buildType.applicationIdSuffix = '.imevalidation'
+                          }
+                          ['debug', 'release'].each { buildType ->
+                              android.sourceSets.getByName(buildType).manifest.srcFile(
+                                  System.getenv('IME_VALIDATION_MANIFEST')
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+          GROOVY
+          cat > "$configuration_dir/AndroidManifest.xml" <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application>
+                  <activity android:name="android.app.NativeActivity">
+                      <meta-data
+                          android:name="com.eltavine.duckdetector.launch_activity"
+                          android:value="com.eltavine.duckdetector.MainActivity" />
+                  </activity>
+                  <activity android:name="com.eltavine.duckdetector.MainActivity" />
+              </application>
+          </manifest>
+          XML
+          printf 'IME_VALIDATION_INIT_SCRIPT=%s\n' "$configuration_dir/init.gradle" >> "$GITHUB_ENV"
+          printf 'IME_VALIDATION_MANIFEST=%s\n' "$configuration_dir/AndroidManifest.xml" >> "$GITHUB_ENV"
+          cp "$configuration_dir/init.gradle" "$configuration_dir/AndroidManifest.xml" ime-validation-config/
+          sha256sum "$configuration_dir/init.gradle" "$configuration_dir/AndroidManifest.xml" > validation-config-sha256.txt
+          cat > build-config.txt <<EOF
+          sourceCommit=$SOURCE_COMMIT
+          appModule=:app
+          namespace=com.eltavine.duckdetector
+          applicationIdSuffix=.imevalidation
+          debugApplicationId=com.eltavine.duckdetector.imevalidation
+          releaseApplicationId=com.eltavine.duckdetector.imevalidation
+          androidTestApplicationId=com.eltavine.duckdetector.imevalidation.test
+          androidTestTargetPackage=com.eltavine.duckdetector.imevalidation
+          nativeLaunchActivity=com.eltavine.duckdetector.MainActivity
+          initScript=$configuration_dir/init.gradle
+          manifestOverlay=$configuration_dir/AndroidManifest.xml
+          queryAllPackages=retained-from-main-manifest
+          validationConfiguration=ci-only-same-complete-source-for-debug-release-and-androidTest
+          knownDifference=SelinuxRepository.expectUntrustedApp-is-false-for-suffixed-package
+          instrumentationSelection=com.eltavine.duckdetector.DetectorRuntimeSmokeTest-detectorId-dangerous_apps
+          excludedPackageAssumption=ExampleInstrumentedTest-and-InstrumentationBootstrapTest-expect-the-official-applicationId
+          EOF
+
+      - name: Self-test repository contract and research tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/test-detector-touch-points.py
+          python3 .github/scripts/test-evidence-records.py
+          python3 .github/scripts/test-jni-contracts.py
+          python3 .github/scripts/test-native-boundaries.py
+          python3 .github/scripts/test-reflection-boundaries.py
+          python3 .github/scripts/test-source-file-length.py
+          python3 .github/scripts/test-text-protocols.py
+          python3 .github/scripts/test-android-toolchain-updates.py
+          python3 .github/scripts/test-android-toolchain-publication.py
+          python3 .github/scripts/test-nightly-release.py
+          python3 .github/scripts/test-nightly-channel.py
+          python3 scripts/test_new_detector.py
+          python3 -m unittest discover -s scripts/tests -p 'test_*.py'
+          for suite in feature/*/research/*/; do
+            compgen -G "${suite}test_*.py" > /dev/null || continue
+            python3 -m unittest discover -s "$suite" -p 'test_*.py'
+          done
+
+      - name: Test host native parsing and feature probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 capability/selinuxpolicy/data/src/test/python/test_sidtab_native.py
+          python3 capability/selinuxpolicy/data/src/test/python/test_proc_attr_native.py
+          python3 capability/selinuxpolicy/data/src/test/python/test_avc_lookup_native.py
+          python3 capability/selinuxpolicy/data/src/test/python/test_status_abi_native.py
+          python3 core/native/src/test/python/test_mount_id_observation.py
+          python3 core/native/src/test/python/test_installed_package_path.py
+          python3 core/native/src/test/python/test_utf8_display.py
+          python3 core/native/src/test/python/test_pipe_memory_reader.py
+          for suite in feature/*/data/src/test/python; do
+            compgen -G "${suite}/test_*_host_native.py" > /dev/null || continue
+            python3 -m unittest discover -s "$suite" -p 'test_*_host_native.py'
+          done
+
+      - name: Verify source contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          for checker in .github/scripts/check-*.py; do
+            python3 "$checker"
+          done
+          expected="$(git -C uihelper rev-list --count HEAD)"
+          actual="$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path('feature/settings/ui/src/main/res/raw/aboutlibraries.json').read_text())
+          print(next(item['artifactVersion'] for item in data['libraries']
+                     if item['uniqueId'] == 'io.github.xiaotong6666:uihelper'))
+          PY
+          )"
+          test "$actual" = "$expected"
+
+      - name: Generate contributors asset for candidate
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          GITHUB_SHA="$SOURCE_COMMIT" ./gradlew --stacktrace --init-script "$IME_VALIDATION_INIT_SCRIPT" \
+            -Pduckdetector.githubContributors.refresh=true :app:generateGithubContributorsAsset
+
+      - name: Run unit tests and build complete Debug and Release applications
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if GITHUB_SHA="$SOURCE_COMMIT" ./gradlew --stacktrace --init-script "$IME_VALIDATION_INIT_SCRIPT" \
+              :build-logic:test unitTest checkPublicApi \
+              :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease 2>&1 | tee full-build.log; then
+              break
+            fi
+            if (( attempt == 3 )) || ! grep -Eq 'Received status code 429|HTTP[^[:space:]]* 429' full-build.log; then
+              exit 1
+            fi
+            sleep $((attempt * 45))
+          done
+
+      - name: Run dependency health and Android lint
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITHUB_SHA="$SOURCE_COMMIT" ./gradlew --stacktrace --init-script "$IME_VALIDATION_INIT_SCRIPT" buildHealth 2>&1 | tee build-health.log
+          ./gradlew --stop
+          GITHUB_SHA="$SOURCE_COMMIT" ./gradlew --stacktrace --init-script "$IME_VALIDATION_INIT_SCRIPT" :app:lintDebug 2>&1 | tee lint.log
+
+      - name: Publish and verify the complete SDK AAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITHUB_SHA="$SOURCE_COMMIT" ./gradlew --stacktrace --init-script "$IME_VALIDATION_INIT_SCRIPT" \
+            :sdk:aar:publish :sdk:aar:verifySdkAar 2>&1 | tee sdk-aar.log
+
+      - name: Build the standalone SDK consumer application
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITHUB_SHA="$SOURCE_COMMIT" ./gradlew --stacktrace --init-script "$IME_VALIDATION_INIT_SCRIPT" \
+            -p samples/sdk-consumer assembleDebug 2>&1 | tee sdk-consumer.log
+
+      - name: Verify artifact identity, launch metadata, and signing certificates
+        if: always()
+        shell: bash
+        env:
+          BUILD_TOOLS: ${{ steps.toolchain.outputs.build-tools }}
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > source-commit-after-build.txt
+          git status --short --untracked-files=no > source-status-after-build.txt
+          if [[ -d app/build/outputs/apk ]]; then
+            mkdir -p apk-manifests
+            find app/build/outputs/apk -name '*.apk' -type f -print0 \
+              | sort -z | xargs -0 -r sha256sum > apk-sha256.txt
+            while IFS= read -r -d '' apk; do
+              printf '\nAPK: %s\n' "$apk"
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify --print-certs "$apk"
+              record="${apk#app/build/outputs/apk/}"
+              record="${record//\//_}"
+              badging="apk-manifests/$record.badging.txt"
+              manifest="apk-manifests/$record.xmltree.txt"
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$apk" > "$badging"
+              "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump xmltree "$apk" --file AndroidManifest.xml > "$manifest"
+              python3 - "$apk" "$badging" "$manifest" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          apk, badging_path, manifest_path = sys.argv[1:]
+          stack = []
+          root = None
+          for line in Path(manifest_path).read_text().splitlines():
+              element = re.match(r'( *)E: ([\w-]+)\b', line)
+              if element:
+                  depth = len(element[1])
+                  while stack and stack[-1][0] >= depth:
+                      stack.pop()
+                  node = {'tag': element[2], 'attrs': {}, 'children': []}
+                  if stack:
+                      stack[-1][1]['children'].append(node)
+                  else:
+                      root = node
+                  stack.append((depth, node))
+                  continue
+              attribute = re.match(r' *A: ([^=(]+)(?:\([^)]*\))?="([^"]*)"', line)
+              if attribute and stack:
+                  stack[-1][1]['attrs'][attribute[1].rsplit(':', 1)[-1]] = attribute[2]
+          assert root is not None, f'No manifest tree: {apk}'
+          app_id = 'com.eltavine.duckdetector.imevalidation'
+          is_test = '/androidTest/' in apk
+          expected_id = app_id + '.test' if is_test else app_id
+          assert root['attrs'].get('package') == expected_id, f'Wrong applicationId: {apk}'
+          if is_test:
+              instrumentation = next(node for node in root['children'] if node['tag'] == 'instrumentation')
+              assert instrumentation['attrs'].get('targetPackage') == app_id, f'Wrong targetPackage: {apk}'
+          else:
+              assert any(node['tag'] == 'uses-permission' and node['attrs'].get('name') ==
+                         'android.permission.QUERY_ALL_PACKAGES' for node in root['children']), apk
+              application = next(node for node in root['children'] if node['tag'] == 'application')
+              activities = [node for node in application['children'] if node['tag'] == 'activity']
+              native = next(node for node in activities if node['attrs'].get('name') == 'android.app.NativeActivity')
+              assert any(node['tag'] == 'meta-data' and node['attrs'].get('name') ==
+                         'com.eltavine.duckdetector.launch_activity' and node['attrs'].get('value') ==
+                         'com.eltavine.duckdetector.MainActivity' for node in native['children']), apk
+              assert any(node['attrs'].get('name') == 'com.eltavine.duckdetector.MainActivity'
+                         for node in activities), apk
+              assert "launchable-activity: name='android.app.NativeActivity' " in Path(badging_path).read_text(), apk
+          print(f'Validated manifest identity and launch configuration: {apk}')
+          PY
+            done < <(find app/build/outputs/apk -name '*.apk' -type f -print0) \
+              > apk-signing-certificates.txt 2>&1
+          fi
+
+      - name: Upload complete application and validation evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ime-full-application-${{ github.run_id }}
+          path: |
+            app/build/outputs/apk/**/*.apk
+            app/build/outputs/mapping/release/mapping.txt
+            **/build/reports/tests/
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.txt
+            build/reports/dependency-analysis/
+            source-commit.txt
+            source-commit-after-build.txt
+            source-submodules.txt
+            source-status-before-build.txt
+            source-status-after-build.txt
+            requested-source-ref.txt
+            apk-sha256.txt
+            apk-signing-certificates.txt
+            apk-manifests/
+            build-config.txt
+            validation-config-sha256.txt
+            ime-validation-config/
+            full-build.log
+            build-health.log
+            lint.log
+            sdk-aar.log
+            sdk-consumer.log
+          if-no-files-found: error
+          retention-days: 7
