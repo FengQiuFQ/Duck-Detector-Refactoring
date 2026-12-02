@@ -148,6 +148,31 @@ class SelinuxAuditRuntimeProbeTest {
         assertTrue(result.sideChannelHits.isEmpty())
     }
 
+    @Test
+    fun `KSU context is supporting evidence separate from controlled and tamper hits`() {
+        for (checked in listOf(true, false)) {
+            val result = SelinuxAuditRuntimeProbe(
+                nativeBridge = FakeSelinuxNativeAuditBridge(SelinuxNativeAuditSnapshot()),
+                logcatReader = FakeSelinuxAuditLogcatReader(
+                    SelinuxAuditLogcatReadResult(
+                        checked = checked,
+                        output = """type=1400 audit(0.0:123): avc: denied { getattr } for comm="worker" name="42" dev="proc" scontext=u:r:untrusted_app:s0:c1,c2 tcontext=u:r:ksu:s0 tclass=dir permissive=0""",
+                        failureReason = if (checked) null else "Permission denied",
+                    ),
+                ),
+            ).inspect()
+
+            assertEquals(checked, result.logcatChecked)
+            assertEquals(if (checked) 1 else 0, result.suspiciousActorHits.size)
+            if (checked) {
+                assertEquals("tcontext=u:r:ksu:s0", result.suspiciousActorHits.single().value)
+                assertTrue(result.suspiciousActorHits.none { it.strongSignal })
+            }
+            assertTrue(result.hits.isEmpty())
+            assertTrue(result.sideChannelHits.isEmpty())
+        }
+    }
+
     private class FakeSelinuxNativeAuditBridge(
         private val snapshot: SelinuxNativeAuditSnapshot,
     ) : SelinuxNativeAuditBridge() {

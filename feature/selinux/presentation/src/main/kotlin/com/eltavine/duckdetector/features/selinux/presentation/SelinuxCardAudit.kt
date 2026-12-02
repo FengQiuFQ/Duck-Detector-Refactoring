@@ -100,10 +100,10 @@ internal fun buildAuditRows(analysis: SelinuxAuditIntegrityAnalysis?): List<Seli
             },
             detail = when {
                 analysis.suspiciousActorHits.isNotEmpty() ->
-                    "Readable AVC denials referenced a root-related process name (comm) or executable (exe). Access to /data/adb alone is not a root-process signal."
+                    "Readable AVC denials referenced a root-related process name (comm), executable (exe) or KSU process context (scontext/tcontext). A target context does not identify the accessing process, and access to /data/adb alone is not a root-process signal."
 
                 analysis.logcatChecked ->
-                    "No su-related actor string surfaced in the readable canonical AVC window."
+                    "No su-related process name, executable or KSU process context surfaced in the readable canonical AVC window."
 
                 else ->
                     "The current app could not read recent auditd event logs."

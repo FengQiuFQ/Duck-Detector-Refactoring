@@ -232,7 +232,7 @@ class SelinuxRepository(
         if (runtimeProbe.suspiciousActorHits.isNotEmpty()) {
             notes += SelinuxAuditNote(
                 SelinuxAuditNoteKind.SU_ACTOR_REFERENCED,
-                "Readable AVC denials referenced a root-related process name or executable. Treat this as supporting evidence, not direct proof of a live root daemon.",
+                "Readable AVC denials referenced a root-related process name, executable or KSU process context. Treat this as supporting evidence, not direct proof of a live root daemon.",
             )
         }
 

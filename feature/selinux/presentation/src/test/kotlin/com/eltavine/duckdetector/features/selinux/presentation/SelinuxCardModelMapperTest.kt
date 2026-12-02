@@ -187,4 +187,34 @@ class SelinuxCardModelMapperTest {
         assertFalse(avcRow.status == DetectorStatus.allClear())
         assertTrue(model.summary.contains("non-proving"))
     }
+
+    @Test
+    fun `KSU target context alone stays a supporting warning`() {
+        val model = mapper.map(SelinuxReport.loading().copy(
+            stage = SelinuxStage.READY,
+            mode = SelinuxMode.ENFORCING,
+            auditIntegrity = SelinuxAuditIntegrityAnalysis(
+                state = SelinuxAuditIntegrityState.EXPOSED,
+                residueHits = emptyList(),
+                runtimeHits = emptyList(),
+                sideChannelHits = emptyList(),
+                suspiciousActorHits = listOf(SelinuxAuditEvidence(
+                    label = "su-related AVC",
+                    value = "tcontext=u:r:ksu:s0",
+                    detail = "type=1400 audit(0.0:123): avc: denied ...",
+                    strongSignal = false,
+                )),
+                logcatChecked = true,
+                notes = emptyList(),
+            ),
+        ))
+
+        assertEquals(DetectorStatus.warning(), model.status)
+        val row = model.auditRows.single { it.label == "su-related AVC" && it.value == "1 hit(s)" }
+        assertEquals(DetectorStatus.warning(), row.status)
+        assertEquals("1 hit(s)", row.value)
+        assertTrue(row.detail.orEmpty().contains("KSU process context (scontext/tcontext)"))
+        assertTrue(row.detail.orEmpty().contains("does not identify the accessing process"))
+        assertTrue(model.auditRows.any { it.value == "tcontext=u:r:ksu:s0" })
+    }
 }

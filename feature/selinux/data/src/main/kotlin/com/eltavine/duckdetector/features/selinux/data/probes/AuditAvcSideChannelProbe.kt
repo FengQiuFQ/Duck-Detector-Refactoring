@@ -209,6 +209,14 @@ class AuditAvcSideChannelProbe {
         record.exe?.trim()?.takeIf { exe ->
             exe.substringAfterLast('/').lowercase() in SUSPICIOUS_COMM_VALUES
         }?.let { return "exe=$it" }
+        val fields = AUDIT_FIELD_REGEX.findAll(record.line).toList()
+        for (field in listOf("tcontext", "scontext")) {
+            val context = fields.singleOrNull { it.groupValues[1] == field }
+                ?.groupValues?.get(2) ?: continue
+            if (KSU_PROCESS_CONTEXT_REGEX.matches(context)) {
+                return "$field=$context"
+            }
+        }
         // path/name refer to the denied target, not the process that accessed it.
         return null
     }
@@ -261,6 +269,11 @@ class AuditAvcSideChannelProbe {
         private val SCONTEXT_REGEX = Regex("""scontext=([^\s]+)""", RegexOption.IGNORE_CASE)
         private val TCONTEXT_REGEX = Regex("""tcontext=([^\s]+)""", RegexOption.IGNORE_CASE)
         private val TCLASS_REGEX = Regex("""tclass=([^\s]+)""", RegexOption.IGNORE_CASE)
+        // Consume quoted fields, including unfinished ones, before looking for bare contexts.
+        private val AUDIT_FIELD_REGEX =
+            Regex("""(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=("[^"]*(?:"|$)|[^\s"]+(?=\s|$))""")
+        private val KSU_PROCESS_CONTEXT_REGEX =
+            Regex("""u:r:ksu:s0(?::c[0-9]+(?:\.c[0-9]+)?(?:,c[0-9]+(?:\.c[0-9]+)?)*)?""")
         private val SUSPICIOUS_COMM_VALUES = setOf(
             "su",
             "magisk",
